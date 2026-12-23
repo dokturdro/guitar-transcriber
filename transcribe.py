@@ -1,4 +1,4 @@
-"""Transcribe an audio file into note names, MIDI, an ASCII guitar tab and a Guitar Pro 5 file.
+"""Transcribe an audio file or YouTube video into note names, MIDI, an ASCII guitar tab and a Guitar Pro 5 file.
 
 basic-pitch detects every note in the recording (written to the MIDI file). Drone strings
 are set aside, then the loudest, highest line is taken as the melody, quantised to an
@@ -6,9 +6,12 @@ eighth-note grid in the given time signature that follows the detected beats, mo
 one register, and laid out on a guitar in standard tuning.
 """
 import argparse
+import re
+import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import guitarpro
 import librosa
@@ -83,6 +86,43 @@ def note_name(pitch: int) -> str:
 
 def is_playable(pitch: int) -> bool:
     return STANDARD_TUNING[-1] <= pitch <= STANDARD_TUNING[0] + MAX_FRET
+
+
+def is_url(source: str) -> bool:
+    return source.lower().startswith(("http://", "https://"))
+
+
+def download_audio(url: str, folder: Path) -> tuple[Path, str]:
+    """Save a video's soundtrack as a WAV file in the folder; return its path and the video title."""
+    # Imported here so that transcribing local files works without yt-dlp.
+    from yt_dlp import DownloadError, YoutubeDL
+
+    options = {
+        "format": "bestaudio/best",
+        "outtmpl": str(folder / "audio.%(ext)s"),
+        "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "wav"}],
+        # A link copied while a playlist is playing means that one video, not the whole list.
+        "noplaylist": True,
+        # Real playlist links are refused below, so look no further than their first entry.
+        "extract_flat": "in_playlist",
+        "playlist_items": "1",
+        # YouTube needs a JavaScript runtime; yt-dlp only looks for deno unless told otherwise.
+        "js_runtimes": {"deno": {}, "node": {}},
+    }
+    with YoutubeDL(options) as downloader:
+        try:
+            info = downloader.extract_info(url, download=False)
+            if info.get("_type") == "playlist":
+                sys.exit("The link is a playlist or channel; link a single video instead.")
+            downloader.process_ie_result(info, download=True)
+        except DownloadError:
+            sys.exit(1)  # yt-dlp has already printed what went wrong.
+    return folder / "audio.wav", info["title"]
+
+
+def folder_name(title: str) -> str:
+    """Replace the characters Windows forbids in file names."""
+    return re.sub(r'[<>:"/\\|?*]', "_", title).strip(" .") or "untitled"
 
 
 def beat_grid(audio_path: Path) -> tuple[np.ndarray, float]:
@@ -255,6 +295,8 @@ def add_beats(voice: guitarpro.models.Voice, length: int, note: Note | None, met
 def guitar_pro_song(melody: list[Note], title: str, tempo: float, meter: Meter) -> guitarpro.models.Song:
     # Guitar Pro counts tempo in quarter notes, the beat tracker in the meter's beat.
     quarters_per_beat = meter.steps_per_beat * 4 / meter.step_note_value
+    # Guitar Pro 5 files store text as cp1252, which lacks emoji and most non-Latin letters.
+    title = title.encode("cp1252", "replace").decode("cp1252")
     song = guitarpro.models.Song(title=title, tempo=round(tempo * quarters_per_beat))
     song.measureHeaders.clear()
     track = song.tracks[0]
@@ -284,9 +326,29 @@ def guitar_pro_song(melody: list[Note], title: str, tempo: float, meter: Meter) 
     return song
 
 
+def transcribe(audio_path: Path, title: str, out_dir: Path, meter: Meter, min_confidence: float) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    _, midi, note_events = predict(audio_path, ICASSP_2022_MODEL_PATH)
+    midi.write(str(out_dir / "all-notes.mid"))
+
+    beat_times, tempo = beat_grid(audio_path)
+    drones = find_drones(note_events, beat_times, meter)
+    if drones:
+        print("Drone strings left out of the melody:", " ".join(note_name(pitch) for pitch in sorted(drones)))
+    melody = extract_melody(note_events, beat_times, meter, drones, min_confidence)
+    align_octaves(melody, meter)
+    assign_frets(melody)
+
+    (out_dir / "melody-notes.txt").write_text(note_names_text(melody, meter))
+    (out_dir / "melody-tab.txt").write_text(ascii_tab(melody, meter))
+    guitarpro.write(guitar_pro_song(melody, title, tempo, meter), str(out_dir / "melody.gp5"))
+    print(f"{len(melody)} melody notes, {bar_count(melody, meter)} bars at {tempo:.0f} BPM -> {out_dir}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("audio", type=Path, help="audio file to transcribe (mp3, wav, ...)")
+    parser.add_argument("audio", help="audio file (mp3, wav, ...) or YouTube link to transcribe")
     parser.add_argument("--time", type=Meter.parse, default=Meter(4, 4),
                         help="time signature, e.g. 4/4, 3/4 or 6/8 (default: 4/4)")
     parser.add_argument("--min-confidence", type=float, default=0.5,
@@ -297,24 +359,15 @@ def main() -> None:
     if not 0 <= args.min_confidence <= 1:
         parser.error("--min-confidence must be between 0 and 1")
 
-    out_dir = args.out / args.audio.stem
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    _, midi, note_events = predict(args.audio, ICASSP_2022_MODEL_PATH)
-    midi.write(str(out_dir / "all-notes.mid"))
-
-    beat_times, tempo = beat_grid(args.audio)
-    drones = find_drones(note_events, beat_times, args.time)
-    if drones:
-        print("Drone strings left out of the melody:", " ".join(note_name(pitch) for pitch in sorted(drones)))
-    melody = extract_melody(note_events, beat_times, args.time, drones, args.min_confidence)
-    align_octaves(melody, args.time)
-    assign_frets(melody)
-
-    (out_dir / "melody-notes.txt").write_text(note_names_text(melody, args.time))
-    (out_dir / "melody-tab.txt").write_text(ascii_tab(melody, args.time))
-    guitarpro.write(guitar_pro_song(melody, args.audio.stem, tempo, args.time), str(out_dir / "melody.gp5"))
-    print(f"{len(melody)} melody notes, {bar_count(melody, args.time)} bars at {tempo:.0f} BPM -> {out_dir}")
+    # Video titles can hold characters that redirected Windows output cannot encode.
+    sys.stdout.reconfigure(errors="replace")
+    if is_url(args.audio):
+        with TemporaryDirectory() as folder:
+            audio_path, title = download_audio(args.audio, Path(folder))
+            transcribe(audio_path, title, args.out / folder_name(title), args.time, args.min_confidence)
+    else:
+        audio_path = Path(args.audio)
+        transcribe(audio_path, audio_path.stem, args.out / audio_path.stem, args.time, args.min_confidence)
 
 
 if __name__ == "__main__":
